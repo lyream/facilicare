@@ -1,17 +1,47 @@
+
 const router = require('express').Router();
-const fs = require('fs');
-const path = require('path');
+const cloudinary = require('cloudinary').v2;
 const db = require('../config/db');
 const upload = require('../middleware/upload');
 const notify = require('../utils/notify');
 const { authenticate, requireAdmin, requireRole } = require('../middleware/auth');
 
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
+
 const STATUSES = ['Pending', 'Ongoing', 'Resolved'];
 const isAdmin = (req) => req.user.role === 'admin';
 const isMaint = (req) => req.user.role === 'maintenance';
 
-const removeFile = (name) => {
-  if (name) fs.unlink(path.join(__dirname, '..', 'uploads', name), () => {});
+const removeFile = async (url) => {
+  if (!url || !url.startsWith('https://res.cloudinary.com/')) return;
+
+  try {
+    const parsed = new URL(url);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const uploadIndex = parts.indexOf('upload');
+
+    if (uploadIndex === -1) return;
+
+    const publicParts = parts.slice(uploadIndex + 1);
+
+    if (publicParts[0] && /^v\d+$/.test(publicParts[0])) {
+      publicParts.shift();
+    }
+
+    const last = publicParts.length - 1;
+    if (last < 0) return;
+
+    publicParts[last] = publicParts[last].replace(/\.[^/.]+$/, '');
+
+    const publicId = publicParts.join('/');
+    if (publicId) await cloudinary.uploader.destroy(publicId);
+  } catch (err) {
+    console.error('Cloudinary deletion error:', err);
+  }
 };
 
 const BASE_SELECT = `
@@ -122,6 +152,7 @@ router.get('/:id/notes', requireRole('admin', 'maintenance'), async (req, res) =
     const report = await findReport(req.params.id);
     if (!report) return res.status(404).json({ message: 'Report not found' });
     if (!canWork(req, report)) return res.status(403).json({ message: 'Forbidden' });
+
     const [rows] = await db.query(
       `SELECT n.id, n.note, n.created_at, u.full_name AS author_name
        FROM report_notes n JOIN users u ON u.id = n.user_id
@@ -139,11 +170,16 @@ router.post('/:id/notes', requireRole('admin', 'maintenance'), async (req, res) 
   try {
     const note = (req.body.note || '').trim();
     if (!note) return res.status(400).json({ message: 'Note cannot be empty' });
+
     const report = await findReport(req.params.id);
     if (!report) return res.status(404).json({ message: 'Report not found' });
     if (!canWork(req, report)) return res.status(403).json({ message: 'Forbidden' });
 
-    const [result] = await db.query('INSERT INTO report_notes (report_id, user_id, note) VALUES (?, ?, ?)', [report.id, req.user.id, note]);
+    const [result] = await db.query(
+      'INSERT INTO report_notes (report_id, user_id, note) VALUES (?, ?, ?)',
+      [report.id, req.user.id, note]
+    );
+
     const [rows] = await db.query(
       `SELECT n.id, n.note, n.created_at, u.full_name AS author_name
        FROM report_notes n JOIN users u ON u.id = n.user_id WHERE n.id = ?`,
@@ -159,15 +195,19 @@ router.post('/:id/notes', requireRole('admin', 'maintenance'), async (req, res) 
 router.post('/', requireRole('student', 'staff', 'admin'), upload.single('photo'), async (req, res) => {
   try {
     const { title, description, category, location } = req.body;
+
     if (!title || !description || !category || !location) {
-      removeFile(req.file?.filename);
       return res.status(400).json({ message: 'Title, description, category and location are required' });
     }
+
+    const photo = req.file ? (await upload.toCloudinary(req.file)).secure_url : null;
+
     const [result] = await db.query(
       `INSERT INTO reports (user_id, title, description, category, location, photo, target_date)
        VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(CURDATE(), INTERVAL 7 DAY))`,
-      [req.user.id, title.trim(), description.trim(), category, location.trim(), req.file?.filename || null]
+      [req.user.id, title.trim(), description.trim(), category, location.trim(), photo]
     );
+
     await notify(req.user.id, result.insertId, 'Your report has been received.');
     res.status(201).json(await findReport(result.insertId));
   } catch (err) {
@@ -179,27 +219,27 @@ router.post('/', requireRole('student', 'staff', 'admin'), upload.single('photo'
 router.put('/:id', requireRole('student', 'staff', 'admin'), upload.single('photo'), async (req, res) => {
   try {
     const report = await findReport(req.params.id);
-    if (!report) { removeFile(req.file?.filename); return res.status(404).json({ message: 'Report not found' }); }
+    if (!report) return res.status(404).json({ message: 'Report not found' });
 
     const owner = report.user_id === req.user.id;
     if (!isAdmin(req) && (!owner || report.status !== 'Pending')) {
-      removeFile(req.file?.filename);
       return res.status(403).json({ message: 'You can only edit your own reports while they are Pending' });
     }
 
     const { title, description, category, location } = req.body;
     if (!title || !description || !category || !location) {
-      removeFile(req.file?.filename);
       return res.status(400).json({ message: 'Title, description, category and location are required' });
     }
 
-    const photo = req.file ? req.file.filename : report.photo;
-    if (req.file) removeFile(report.photo);
+    const photo = req.file ? (await upload.toCloudinary(req.file)).secure_url : report.photo;
 
     await db.query(
       `UPDATE reports SET title = ?, description = ?, category = ?, location = ?, photo = ? WHERE id = ?`,
       [title.trim(), description.trim(), category, location.trim(), photo, report.id]
     );
+
+    if (req.file && report.photo) await removeFile(report.photo);
+
     res.json(await findReport(report.id));
   } catch (err) {
     console.error(err);
@@ -220,6 +260,7 @@ router.patch('/:id/manage', requireAdmin, async (req, res) => {
       if (!u.length) return res.status(400).json({ message: 'Please choose a valid maintenance staff member' });
       assignee = u[0].id;
     }
+
     if (target_date && !/^\d{4}-\d{2}-\d{2}$/.test(target_date)) {
       return res.status(400).json({ message: 'Invalid target date' });
     }
@@ -229,9 +270,11 @@ router.patch('/:id/manage', requireAdmin, async (req, res) => {
       target_date || report.target_date,
       report.id,
     ]);
+
     if (assignee && assignee !== report.assigned_to) {
       await notify(assignee, report.id, `You were assigned to a report: ${report.title}`);
     }
+
     res.json(await findReport(report.id));
   } catch (err) {
     console.error(err);
@@ -243,14 +286,17 @@ router.patch('/:id/status', requireRole('admin', 'maintenance'), async (req, res
   try {
     const { status, admin_remarks } = req.body;
     if (!STATUSES.includes(status)) return res.status(400).json({ message: 'Invalid status' });
+
     const report = await findReport(req.params.id);
     if (!report) return res.status(404).json({ message: 'Report not found' });
     if (!canWork(req, report)) return res.status(403).json({ message: 'Forbidden' });
+
     if (report.status === 'Resolved' && status !== 'Resolved') {
       return res.status(400).json({ message: 'This report is resolved. Use "Reopen report" instead.' });
     }
 
     const changed = report.status !== status;
+
     await db.query('UPDATE reports SET status = ?, admin_remarks = ?, resolved_at = ? WHERE id = ?', [
       status,
       admin_remarks?.trim() || null,
@@ -258,8 +304,12 @@ router.patch('/:id/status', requireRole('admin', 'maintenance'), async (req, res
       report.id,
     ]);
 
-    if (changed && status === 'Ongoing') await notify(report.user_id, report.id, 'Your reported issue is now being repaired.');
-    if (changed && status === 'Resolved') await notify(report.user_id, report.id, 'Your reported issue has been resolved.');
+    if (changed && status === 'Ongoing') {
+      await notify(report.user_id, report.id, 'Your reported issue is now being repaired.');
+    }
+    if (changed && status === 'Resolved') {
+      await notify(report.user_id, report.id, 'Your reported issue has been resolved.');
+    }
 
     res.json(await findReport(report.id));
   } catch (err) {
@@ -271,12 +321,16 @@ router.patch('/:id/status', requireRole('admin', 'maintenance'), async (req, res
 router.post('/:id/after-photo', requireRole('admin', 'maintenance'), upload.single('after_photo'), async (req, res) => {
   try {
     const report = await findReport(req.params.id);
-    if (!report) { removeFile(req.file?.filename); return res.status(404).json({ message: 'Report not found' }); }
-    if (!canWork(req, report)) { removeFile(req.file?.filename); return res.status(403).json({ message: 'Forbidden' }); }
+    if (!report) return res.status(404).json({ message: 'Report not found' });
+    if (!canWork(req, report)) return res.status(403).json({ message: 'Forbidden' });
     if (!req.file) return res.status(400).json({ message: 'Please choose a photo' });
 
-    removeFile(report.after_photo);
-    await db.query('UPDATE reports SET after_photo = ? WHERE id = ?', [req.file.filename, report.id]);
+    const photo = (await upload.toCloudinary(req.file)).secure_url;
+
+    await db.query('UPDATE reports SET after_photo = ? WHERE id = ?', [photo, report.id]);
+
+    if (report.after_photo) await removeFile(report.after_photo);
+
     res.json(await findReport(report.id));
   } catch (err) {
     console.error(err);
@@ -299,11 +353,18 @@ router.post('/:id/reopen', requireAdmin, async (req, res) => {
        WHERE id = ?`,
       [report.id]
     );
-    removeFile(report.after_photo);
-    await db.query('INSERT INTO report_notes (report_id, user_id, note) VALUES (?, ?, ?)', [report.id, req.user.id, `Reopened: ${reason}`]);
+
+    if (report.after_photo) await removeFile(report.after_photo);
+
+    await db.query(
+      'INSERT INTO report_notes (report_id, user_id, note) VALUES (?, ?, ?)',
+      [report.id, req.user.id, `Reopened: ${reason}`]
+    );
 
     await notify(report.user_id, report.id, 'Your reported issue has been reopened.');
-    if (report.assigned_to) await notify(report.assigned_to, report.id, `A report assigned to you was reopened: ${report.title}`);
+    if (report.assigned_to) {
+      await notify(report.assigned_to, report.id, `A report assigned to you was reopened: ${report.title}`);
+    }
 
     res.json(await findReport(report.id));
   } catch (err) {
@@ -321,9 +382,12 @@ router.delete('/:id', requireRole('student', 'staff', 'admin'), async (req, res)
     if (!isAdmin(req) && (!owner || report.status !== 'Pending')) {
       return res.status(403).json({ message: 'You can only delete your own reports while they are Pending' });
     }
+
     await db.query('DELETE FROM reports WHERE id = ?', [report.id]);
-    removeFile(report.photo);
-    removeFile(report.after_photo);
+
+    if (report.photo) await removeFile(report.photo);
+    if (report.after_photo) await removeFile(report.after_photo);
+
     res.json({ message: 'Report deleted' });
   } catch (err) {
     console.error(err);

@@ -10,7 +10,12 @@ api.interceptors.request.use((config) => {
   return config
 })
 
-export const photoUrl = (name) => (name ? `${API_URL}/uploads/${name}` : null)
+export const photoUrl = (name) =>
+  name
+    ? name.startsWith('http')
+      ? name
+      : `${API_URL}/uploads/${name}`
+    : null;
 export const errMsg = (err) => err.response?.data?.message || 'Something went wrong. Please try again.'
 
 export default api

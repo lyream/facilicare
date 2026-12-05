@@ -86,7 +86,7 @@ export default function ReportList() {
       <div className="card mb-4 space-y-3 p-3">
         <div className="relative">
           <Search size={16} className="absolute left-3 top-2.5 text-gray-400" />
-          <input value={f.search} onChange={set('search')} placeholder="Search title, location, reporter, assigned person…" className="field pl-9" />
+          <input value={f.search} onChange={set('search')} placeholder="Search title, location, assigned person…" className="field pl-9" />
         </div>
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <select value={f.status} onChange={set('status')} className="field">
